@@ -178,6 +178,100 @@ class SftpManager:
     def mkdir(self, path: str) -> None:
         self.sftp_client.mkdir(path)
 
+    def ensure_remote_dir(self, remote_path: str) -> None:
+        """Crea ricorsivamente una cartella remota se non esiste già."""
+        if not self.sftp_client:
+            raise ConnectionError("Client non connesso.")
+        norm_path = posixpath.normpath(remote_path)
+        if norm_path in ("", "/", "."):
+            return
+        try:
+            attrs = self.sftp_client.stat(norm_path)
+            if not stat.S_ISDIR(attrs.st_mode):
+                raise OSError(f"Esiste già un file con il percorso: {norm_path}")
+            return
+        except (FileNotFoundError, IOError):
+            pass
+
+        parent = posixpath.dirname(norm_path)
+        if parent and parent != norm_path:
+            self.ensure_remote_dir(parent)
+        try:
+            self.mkdir(norm_path)
+        except IOError:
+            attrs = self.sftp_client.stat(norm_path)
+            if not stat.S_ISDIR(attrs.st_mode):
+                raise
+
+    def upload_directory(self, local_dir: str, remote_parent_dir: str, progress_callback=None) -> None:
+        """Carica ricorsivamente una cartella locale (incluse sottocartelle vuote) sul server SFTP."""
+        if not self.sftp_client:
+            raise ConnectionError("Client non connesso.")
+
+        norm_local = os.path.normpath(local_dir)
+        if not os.path.isdir(norm_local):
+            raise NotADirectoryError(f"Cartella locale non valida: {local_dir}")
+
+        folder_name = os.path.basename(norm_local)
+        if not folder_name:
+            raise ValueError(f"Impossibile determinare il nome della cartella per: {local_dir}")
+
+        remote_root = posixpath.join(remote_parent_dir, folder_name)
+
+        dirs_to_create: list[str] = [remote_root]
+        files_to_upload: list[tuple[str, str, str, int]] = []
+        total_bytes = 0
+
+        for root, dirs, files in os.walk(norm_local):
+            rel_root = os.path.relpath(root, norm_local)
+            if rel_root == ".":
+                current_remote = remote_root
+            else:
+                rel_posix = rel_root.replace(os.sep, "/")
+                current_remote = posixpath.join(remote_root, rel_posix)
+
+            for d in sorted(dirs):
+                dirs_to_create.append(posixpath.join(current_remote, d))
+
+            for f in sorted(files):
+                local_file = os.path.join(root, f)
+                remote_file = posixpath.join(current_remote, f)
+                rel_display = f if rel_root == "." else posixpath.join(rel_root.replace(os.sep, "/"), f)
+                size = os.path.getsize(local_file)
+                total_bytes += size
+                files_to_upload.append((local_file, remote_file, rel_display, size))
+
+        if progress_callback:
+            progress_callback(f"Creazione cartelle per {folder_name}...", 0)
+        for rdir in dirs_to_create:
+            self.ensure_remote_dir(rdir)
+
+        total_files = len(files_to_upload)
+        if total_files == 0:
+            if progress_callback:
+                progress_callback(f"Cartella {folder_name} creata.", 100)
+            return
+
+        uploaded_bytes = 0
+        for idx, (local_file, remote_file, rel_display, size) in enumerate(files_to_upload, start=1):
+            if progress_callback:
+                pct = int(uploaded_bytes * 100 / total_bytes) if total_bytes > 0 else int((idx - 1) * 100 / total_files)
+                progress_callback(f"Caricamento {rel_display} ({idx}/{total_files})", pct)
+
+            def cb(done: int, fsize: int, base=uploaded_bytes, rel=rel_display, i=idx):
+                if progress_callback:
+                    if total_bytes > 0:
+                        pct_val = int((base + done) * 100 / total_bytes)
+                    else:
+                        pct_val = int(i * 100 / total_files)
+                    progress_callback(f"Caricamento {rel} ({i}/{total_files})", pct_val)
+
+            self.upload(local_file, remote_file, callback=cb)
+            uploaded_bytes += size
+
+        if progress_callback:
+            progress_callback(f"Caricamento {folder_name} completato.", 100)
+
 
 class ProfileManager:
     """Gestore persistenza profili di connessione con migrazione automatica."""
@@ -433,6 +527,9 @@ class MainWindow(QMainWindow):
         self.btn_up = QPushButton("Carica File")
         self.btn_up.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_ArrowUp))
         self.btn_up.setEnabled(False); self.btn_up.clicked.connect(self._upload_file)
+        self.btn_up_folder = QPushButton("Carica Cartella")
+        self.btn_up_folder.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.btn_up_folder.setEnabled(False); self.btn_up_folder.clicked.connect(self._upload_folder)
         self.btn_mk = QPushButton("Nuova Cartella")
         self.btn_mk.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder))
         self.btn_mk.setEnabled(False); self.btn_mk.clicked.connect(self._create_directory)
@@ -440,7 +537,7 @@ class MainWindow(QMainWindow):
         btn_exit.setObjectName("Danger")
         btn_exit.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton))
         btn_exit.clicked.connect(self.close)
-        act_l.addWidget(self.btn_up); act_l.addWidget(self.btn_mk); act_l.addStretch(); act_l.addWidget(btn_exit)
+        act_l.addWidget(self.btn_up); act_l.addWidget(self.btn_up_folder); act_l.addWidget(self.btn_mk); act_l.addStretch(); act_l.addWidget(btn_exit)
         work_layout.addLayout(act_l)
 
         main_layout.addWidget(work_area)
@@ -570,13 +667,13 @@ class MainWindow(QMainWindow):
 
             def _on_connected(_result):
                 self.btn_conn.setText("Disconnetti"); self.btn_conn.setStyleSheet("background-color: #e67e22; color: white; font-weight: 600;")
-                self.btn_up.setEnabled(True); self.btn_mk.setEnabled(True); self.refresh_list()
+                self.btn_up.setEnabled(True); self.btn_up_folder.setEnabled(True); self.btn_mk.setEnabled(True); self.refresh_list()
 
             self._run_async(_do_connect, on_success=_on_connected, busy_text="Connessione in corso...")
         else:
             self.sftp_manager.disconnect(); self.btn_conn.setText("Connetti")
             self.btn_conn.setStyleSheet("")
-            self.btn_up.setEnabled(False); self.btn_mk.setEnabled(False); self.file_list.clear()
+            self.btn_up.setEnabled(False); self.btn_up_folder.setEnabled(False); self.btn_mk.setEnabled(False); self.file_list.clear()
             self.btn_up_dir.setEnabled(False); self._set_breadcrumb("/")
 
     def refresh_list(self) -> None:
@@ -740,6 +837,21 @@ class MainWindow(QMainWindow):
 
         self._run_transfer(_task, on_done=self.refresh_list,
                             on_error=lambda m: QMessageBox.critical(self, "Errore", f"Impossibile completare il caricamento.\n{m}"))
+
+    def _upload_folder(self) -> None:
+        local_dir = QFileDialog.getExistingDirectory(self, "Carica Cartella")
+        if not local_dir:
+            return
+        remote_dir = self.sftp_manager.current_remote_path
+
+        def _task(emit):
+            self.sftp_manager.upload_directory(local_dir, remote_dir, progress_callback=emit)
+
+        self._run_transfer(
+            _task,
+            on_done=self.refresh_list,
+            on_error=lambda m: QMessageBox.critical(self, "Errore", f"Impossibile completare il caricamento della cartella.\n{m}")
+        )
 
     def _create_directory(self) -> None:
         n, ok = QInputDialog.getText(self, "Nuova Cartella", "Nome:")
