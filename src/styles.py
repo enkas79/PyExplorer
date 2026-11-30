@@ -22,6 +22,7 @@ STYLE_SHEET = """
             QPushButton#Secondary:hover { background-color: #2574a9; }
             QPushButton#Danger { background-color: #c0392b; color: white; }
             QPushButton#Danger:hover { background-color: #a93226; }
+            QPushButton#Primary:disabled, QPushButton#Secondary:disabled, QPushButton#Danger:disabled { background-color: #eceff3; color: #a8b0bb; }
             QListWidget { background: white; border: 1px solid #e1e4e8; border-radius: 6px; padding: 4px; outline: none; }
             QListWidget::item { padding: 6px 8px; border-radius: 4px; }
             QListWidget::item:hover { background-color: #eef2f7; }

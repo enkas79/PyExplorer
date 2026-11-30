@@ -102,6 +102,8 @@ class SftpManager:
         self.ssh_client: Optional[paramiko.SSHClient] = None
         self.sftp_client: Optional[paramiko.SFTPClient] = None
         self.current_remote_path: str = "/"
+        self.host: str = ""
+        self.user: str = ""
 
     def connect(self, host: str, user: str, psw: str) -> bool:
         client = paramiko.SSHClient()
@@ -122,6 +124,8 @@ class SftpManager:
         client.get_host_keys().save(KNOWN_HOSTS_FILE)
         self.ssh_client = client
         self.sftp_client = sftp
+        self.host = host
+        self.user = user
         self.current_remote_path = sftp.normalize('.')
         return True
 
@@ -134,6 +138,8 @@ class SftpManager:
             if self.ssh_client: self.ssh_client.close()
         finally:
             self.ssh_client = None
+            self.host = ""
+            self.user = ""
 
     def list_dir(self, path: str) -> list[paramiko.SFTPAttributes]:
         if not self.sftp_client: raise ConnectionError("Client non connesso.")
@@ -533,11 +539,16 @@ class MainWindow(QMainWindow):
         self.btn_mk = QPushButton("Nuova Cartella")
         self.btn_mk.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder))
         self.btn_mk.setEnabled(False); self.btn_mk.clicked.connect(self._create_directory)
+        self.btn_term = QPushButton("Apri Terminale")
+        self.btn_term.setObjectName("Secondary")
+        self.btn_term.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+        self.btn_term.setToolTip("Apri un terminale SSH nel percorso remoto corrente")
+        self.btn_term.setEnabled(False); self.btn_term.clicked.connect(lambda: self._open_terminal())
         btn_exit = QPushButton("Esci")
         btn_exit.setObjectName("Danger")
         btn_exit.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton))
         btn_exit.clicked.connect(self.close)
-        act_l.addWidget(self.btn_up); act_l.addWidget(self.btn_up_folder); act_l.addWidget(self.btn_mk); act_l.addStretch(); act_l.addWidget(btn_exit)
+        act_l.addWidget(self.btn_up); act_l.addWidget(self.btn_up_folder); act_l.addWidget(self.btn_mk); act_l.addWidget(self.btn_term); act_l.addStretch(); act_l.addWidget(btn_exit)
         work_layout.addLayout(act_l)
 
         main_layout.addWidget(work_area)
@@ -667,13 +678,13 @@ class MainWindow(QMainWindow):
 
             def _on_connected(_result):
                 self.btn_conn.setText("Disconnetti"); self.btn_conn.setStyleSheet("background-color: #e67e22; color: white; font-weight: 600;")
-                self.btn_up.setEnabled(True); self.btn_up_folder.setEnabled(True); self.btn_mk.setEnabled(True); self.refresh_list()
+                self.btn_up.setEnabled(True); self.btn_up_folder.setEnabled(True); self.btn_mk.setEnabled(True); self.btn_term.setEnabled(True); self.refresh_list()
 
             self._run_async(_do_connect, on_success=_on_connected, busy_text="Connessione in corso...")
         else:
             self.sftp_manager.disconnect(); self.btn_conn.setText("Connetti")
             self.btn_conn.setStyleSheet("")
-            self.btn_up.setEnabled(False); self.btn_up_folder.setEnabled(False); self.btn_mk.setEnabled(False); self.file_list.clear()
+            self.btn_up.setEnabled(False); self.btn_up_folder.setEnabled(False); self.btn_mk.setEnabled(False); self.btn_term.setEnabled(False); self.file_list.clear()
             self.btn_up_dir.setEnabled(False); self._set_breadcrumb("/")
 
     def refresh_list(self) -> None:
@@ -779,13 +790,24 @@ class MainWindow(QMainWindow):
                             on_error=lambda m: QMessageBox.critical(self, "Errore", f"Impossibile aprire il file.\n{m}"))
 
     def _show_context_menu(self, pos: QPoint) -> None:
-        sel = [i for i in self.file_list.selectedItems() if i.data(Qt.ItemDataRole.UserRole) != ".."]
-        if not sel: return
         style = self.style()
+        sel = [i for i in self.file_list.selectedItems() if i.data(Qt.ItemDataRole.UserRole) != ".."]
+        if not sel:
+            if not self.sftp_manager.sftp_client:
+                return
+            menu = QMenu()
+            a_term = menu.addAction(style.standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), "Apri Terminale qui")
+            a_term.triggered.connect(lambda: self._open_terminal())
+            menu.exec(self.file_list.mapToGlobal(pos))
+            return
         menu = QMenu()
         if len(sel) == 1:
             name = sel[0].data(Qt.ItemDataRole.UserRole)
-            if not sel[0].data(ROLE_IS_DIR):
+            if sel[0].data(ROLE_IS_DIR):
+                a_term = menu.addAction(style.standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), "Apri Terminale qui")
+                target = posixpath.join(self.sftp_manager.current_remote_path, name)
+                a_term.triggered.connect(lambda checked=False, p=target: self._open_terminal(p))
+            else:
                 a = menu.addAction(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView), "Edita (Remoto)")
                 a.triggered.connect(lambda: self._edit_remote(name))
             a = menu.addAction(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView), "Rinomina")
@@ -852,6 +874,15 @@ class MainWindow(QMainWindow):
             on_done=self.refresh_list,
             on_error=lambda m: QMessageBox.critical(self, "Errore", f"Impossibile completare il caricamento della cartella.\n{m}")
         )
+
+    def _open_terminal(self, target_path: Optional[str] = None) -> None:
+        host = self.sftp_manager.host or self.txt_host.text().strip()
+        user = self.sftp_manager.user or self.txt_user.text().strip()
+        remote_dir = target_path if isinstance(target_path, str) and target_path else self.sftp_manager.current_remote_path
+        try:
+            utils.open_ssh_terminal(host, user, remote_dir)
+        except Exception as e:
+            QMessageBox.critical(self, "Errore Terminale", f"Impossibile aprire il terminale SSH.\n{e}")
 
     def _create_directory(self) -> None:
         n, ok = QInputDialog.getText(self, "Nuova Cartella", "Nome:")
