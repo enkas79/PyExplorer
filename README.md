@@ -17,7 +17,7 @@ Delete: Manage remote storage directly from the UI.
 
 Context Menu: Right-click support for all major file operations.
 
-Secure by default: SSH host keys are verified against a persistent known_hosts (TOFU), and passwords are stored in the OS keyring (with encrypted-file fallback, written with 0600 permissions) instead of plain text.
+PyExplorer saves each server's SSH host key in its own `known_hosts` file after the first successful SFTP connection and checks that key on later connections. It uses the OS keyring for saved passwords when available. If saving to the keyring fails, passwords may be stored in the local profile file in plain text.
 
 🛠️ Requirements
 To run PyExplorer, you need Python installed on your system along with the following libraries:
@@ -35,13 +35,20 @@ Add a device: Enter a Name, IP, Username, and Password, then click Save.
 
 Connect: Select a device from the sidebar and hit Connect.
 
+**Reset SSH host keys**
+
+If PyExplorer reports that a server's host key has changed, verify that you are connecting to the intended server before resetting its saved key.
+
+- **Reset SSH → Reimposta chiavi di un host…** removes the saved keys for one IP address or hostname. Enter the address and confirm. The next successful SFTP connection saves the new key.
+- **Reset SSH → Reimposta tutte le chiavi SSH…** clears PyExplorer's entire host key store after confirmation.
+
 👤 Author
 Enrico Martini - Lead Developer
 
 GitHub: enkas79
 
 📝 Version
-Current Version: 1.7.1
+Current Version: 1.11.0
 
 📄 License
 This project is licensed under the MIT License.
