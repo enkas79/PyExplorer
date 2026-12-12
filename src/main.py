@@ -15,6 +15,8 @@ import posixpath
 import sys
 import requests
 import platform
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Optional
 
 import paramiko
@@ -27,7 +29,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy
 )
 from PyQt6.QtGui import QAction, QFont, QDesktopServices, QIcon, QPixmap
-from PyQt6.QtCore import Qt, QPoint, QThread, pyqtSignal, QUrl, QSize
+from PyQt6.QtCore import Qt, QPoint, QThread, pyqtSignal, QUrl, QSize, QLockFile
 
 import utils
 import styles
@@ -97,6 +99,31 @@ VERSION: str = _read_version()
 # LOGICA DI BUSINESS (MODEL)
 # ==========================================
 
+@contextmanager
+def _lock_host_keys() -> Iterator[None]:
+    lock = QLockFile(KNOWN_HOSTS_FILE + ".lock")
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(2000):
+        if lock.error() == QLockFile.LockError.LockFailedError:
+            raise OSError("L’archivio delle chiavi SSH è in uso. Riprova tra poco.")
+        raise OSError("Impossibile accedere all’archivio delle chiavi SSH.")
+    try:
+        yield
+    finally:
+        lock.unlock()
+
+
+def _save_host_keys(keys: paramiko.HostKeys) -> None:
+    fd, path = tempfile.mkstemp(prefix="known_hosts.", dir=os.path.dirname(KNOWN_HOSTS_FILE))
+    os.close(fd)
+    try:
+        keys.save(path)
+        os.replace(path, KNOWN_HOSTS_FILE)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
 class SftpManager:
     """Gestore delle operazioni SFTP."""
     def __init__(self) -> None:
@@ -108,27 +135,54 @@ class SftpManager:
 
     def connect(self, host: str, user: str, psw: str) -> bool:
         client = paramiko.SSHClient()
-        known = paramiko.HostKeys()
-        if os.path.exists(KNOWN_HOSTS_FILE):
-            known.load(KNOWN_HOSTS_FILE)
-        if host in known:
-            client.load_host_keys(KNOWN_HOSTS_FILE)
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        else:
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        keys = client.get_host_keys()
         try:
-            client.connect(hostname=host, username=user, password=psw, timeout=10)
-            sftp = client.open_sftp()
+            with _lock_host_keys():
+                try:
+                    # Carica in memoria per salvare solo dopo una connessione SFTP riuscita.
+                    keys.load(KNOWN_HOSTS_FILE)
+                except FileNotFoundError:
+                    pass
+                new_host = host not in keys
+                if new_host:
+                    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                client.connect(hostname=host, username=user, password=psw, timeout=10)
+                sftp = client.open_sftp()
+                remote_path = sftp.normalize('.')
+                if new_host:
+                    _save_host_keys(keys)
         except Exception:
             client.close()
             raise
-        client.get_host_keys().save(KNOWN_HOSTS_FILE)
         self.ssh_client = client
         self.sftp_client = sftp
         self.host = host
         self.user = user
-        self.current_remote_path = sftp.normalize('.')
+        self.current_remote_path = remote_path
         return True
+
+    @staticmethod
+    def reset_host_keys(host: "str | None" = None) -> bool:
+        """Dimentica le chiavi dell’host indicato, oppure tutte se host è None."""
+        with _lock_host_keys():
+            remaining = paramiko.HostKeys()
+            try:
+                if host is None:
+                    if os.path.getsize(KNOWN_HOSTS_FILE) == 0:
+                        return False
+                else:
+                    keys = paramiko.HostKeys(KNOWN_HOSTS_FILE)
+                    if host not in keys:
+                        return False
+                    for name, entries in keys.items():
+                        if name == host or (name.startswith("|1|") and keys.hash_host(host, name) == name):
+                            continue
+                        for key_type, key in entries.items():
+                            remaining.add(name, key_type, key)
+            except FileNotFoundError:
+                return False
+            _save_host_keys(remaining)
+            return True
 
     def disconnect(self) -> None:
         try:
@@ -673,6 +727,12 @@ class MainWindow(QMainWindow):
 
     def _create_menu_bar(self) -> None:
         """Crea la barra dei menu principale dell'applicazione."""
+        reset_menu = self.menuBar().addMenu("Reset SSH")
+        reset_host = reset_menu.addAction("Reimposta chiavi di un host…")
+        reset_host.triggered.connect(self._reset_host_keys)
+        reset_all = reset_menu.addAction("Reimposta tutte le chiavi SSH…")
+        reset_all.triggered.connect(lambda: self._confirm_host_key_reset())
+
         m = self.menuBar().addMenu("Aiuto")
 
         # Azione: Informazioni
@@ -697,6 +757,39 @@ class MainWindow(QMainWindow):
             )
         )
         m.addAction(a_guida)
+
+    def _reset_host_keys(self) -> None:
+        host, accepted = QInputDialog.getText(
+            self, "Reset chiavi SSH", "Indirizzo IP o nome host", text=self.txt_host.text().strip()
+        )
+        host = host.strip()
+        if accepted and host:
+            self._confirm_host_key_reset(host)
+
+    def _confirm_host_key_reset(self, host: "str | None" = None) -> None:
+        title = "Reset chiavi SSH"
+        scope = f"le chiavi SSH salvate per {host}" if host else "tutte le chiavi SSH salvate"
+        answer = QMessageBox.question(
+            self, title,
+            f"Vuoi rimuovere {scope}?\n\n"
+            "Al prossimo collegamento PyExplorer memorizzerà la chiave presentata dal server. "
+            "Verifica l’identità del server prima di riconnetterti.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        def _on_reset(removed: bool) -> None:
+            message = "Chiavi SSH rimosse." if removed else "Nessuna chiave SSH da rimuovere."
+            QMessageBox.information(self, title, message)
+
+        self._run_async(
+            lambda: self.sftp_manager.reset_host_keys(host),
+            on_success=_on_reset,
+            on_error=lambda msg: QMessageBox.warning(self, title, f"Reset non riuscito.\n{msg}"),
+            busy_text="Reset delle chiavi SSH in corso…",
+        )
 
     def _show_about(self) -> None:
         QMessageBox.about(
@@ -825,10 +918,18 @@ class MainWindow(QMainWindow):
 
     def _toggle_connection(self) -> None:
         if self.btn_conn.text() == "Connetti":
-            host, user, psw = self.txt_host.text(), self.txt_user.text(), self.txt_pass.text()
+            host = self.txt_host.text().strip()
+            user, psw = self.txt_user.text(), self.txt_pass.text()
 
-            def _do_connect():
-                return self.sftp_manager.connect(host, user, psw)
+            def _do_connect() -> bool:
+                try:
+                    return self.sftp_manager.connect(host, user, psw)
+                except paramiko.BadHostKeyException as exc:
+                    raise RuntimeError(
+                        f"La chiave SSH di {host} è diversa da quella salvata.\n\n"
+                        "Se hai verificato l’identità del server, usa Reset SSH → "
+                        "Reimposta chiavi di un host e poi riprova."
+                    ) from exc
 
             def _on_connected(_result):
                 self.btn_conn.setText("Disconnetti")
