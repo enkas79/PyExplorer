@@ -8,29 +8,46 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  contents: read
 
 jobs:
+  # ==========================================
+  # JOB 0: LETTURA VERSIONE
+  # ==========================================
+  version:
+    name: Leggi versione
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+    - name: Checkout del codice
+      uses: actions/checkout@v7
+
+    - name: Leggi e sanitizza version.txt
+      id: read
+      shell: bash
+      run: |
+        VERSION=$(tr -d '[:space:]' < version.txt)
+        if [ -z "$VERSION" ]; then
+          echo "::error::version.txt e' vuoto."
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   # ==========================================
   # JOB 1: BUILD PER WINDOWS (.exe con Installer)
   # ==========================================
   build-windows:
+    needs: version
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
     - name: Checkout del codice
-      uses: actions/checkout@v4
-
-    - name: Leggi la versione da version.txt
-      shell: bash
-      run: |
-        VERSION=$(cat version.txt)
-        echo "VERSION=$VERSION" >> $GITHUB_ENV
+      uses: actions/checkout@v7
 
     - name: Installazione Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: '3.10'
 
@@ -49,12 +66,12 @@ jobs:
     - name: Creazione Cartella Eseguibile (PyInstaller)
       shell: bash
       run: |
-        ICON_ARGS=""
+        ICON_ARGS=()
         if [ -f "icon.ico" ]; then
-          ICON_ARGS="--icon=icon.ico --add-data icon.png;."
+          ICON_ARGS=(--icon=icon.ico --add-data "icon.png;.")
           echo "Trovata icona: la includo nella build."
         fi
-        pyinstaller --onedir --noconsole --name=PyExplorer $ICON_ARGS --add-data "version.txt;." src/main.py
+        pyinstaller --onedir --noconsole --name=PyExplorer "${ICON_ARGS[@]}" --add-data "version.txt;." src/main.py
 
     - name: Creazione script Inno Setup (.iss)
       run: |
@@ -90,31 +107,25 @@ jobs:
       run: |
         & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" setup_config.iss
 
-    - name: Pubblica la Release su GitHub (Windows)
-      uses: softprops/action-gh-release@v2
+    - name: Carica artifact Windows
+      uses: actions/upload-artifact@v7
       with:
-        tag_name: v${{ env.VERSION }}
-        name: PyExplorer v${{ env.VERSION }}
-        body: "Nuovo aggiornamento di PyExplorer rilasciato. Scarica l'installer per Windows o il pacchetto per Linux!"
-        files: Output_Installer/PyExplorer_Setup_v${{ env.VERSION }}.exe
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
+        name: release-windows
+        path: Output_Installer/PyExplorer_Setup_v${{ env.VERSION }}.exe
+        if-no-files-found: error
+        compression-level: 0
 
   # ==========================================
   # JOB 2: BUILD PER LINUX (.deb in /opt/)
   # ==========================================
   build-linux:
+    needs: version
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
     - name: Checkout del codice
-      uses: actions/checkout@v4
-
-    - name: Leggi la versione da version.txt
-      shell: bash
-      run: |
-        VERSION=$(cat version.txt)
-        echo "VERSION=$VERSION" >> $GITHUB_ENV
+      uses: actions/checkout@v7
 
     - name: Installazione dipendenze di sistema (Debian/Ubuntu)
       run: |
@@ -122,7 +133,7 @@ jobs:
         sudo apt-get install -y imagemagick dpkg-dev
 
     - name: Installazione Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: '3.10'
 
@@ -134,31 +145,30 @@ jobs:
     - name: Creazione Eseguibile Linux (PyInstaller)
       shell: bash
       run: |
-        ICON_ARGS=""
+        ICON_ARGS=()
         if [ -f "icon.png" ]; then
           # Nota: Su Linux si usa i due punti ':' per separare i path in --add-data
-          ICON_ARGS="--icon=icon.png --add-data icon.png:."
+          ICON_ARGS=(--icon=icon.png --add-data "icon.png:.")
           echo "Trovata icon.png: la includo nella build."
         fi
-        pyinstaller --onedir --noconsole --name=PyExplorer $ICON_ARGS --add-data "version.txt:." src/main.py
+        pyinstaller --onedir --noconsole --name=PyExplorer "${ICON_ARGS[@]}" --add-data "version.txt:." src/main.py
 
     - name: Impacchettamento nel formato Debian (.deb)
       shell: bash
       run: |
-        VERSION=${{ env.VERSION }}
         DEB_DIR="PyExplorer_v${VERSION}_amd64"
-        
+
         # 1. Crea la struttura delle cartelle standard di Linux
-        mkdir -p $DEB_DIR/DEBIAN
-        mkdir -p $DEB_DIR/opt/PyExplorer
-        mkdir -p $DEB_DIR/usr/share/applications
+        mkdir -p "$DEB_DIR/DEBIAN"
+        mkdir -p "$DEB_DIR/opt/PyExplorer"
+        mkdir -p "$DEB_DIR/usr/share/applications"
 
         # 2. Copia l'applicazione dentro /opt/
-        cp -r dist/PyExplorer/* $DEB_DIR/opt/PyExplorer/
-        chmod +x $DEB_DIR/opt/PyExplorer/PyExplorer
+        cp -r dist/PyExplorer/* "$DEB_DIR/opt/PyExplorer/"
+        chmod +x "$DEB_DIR/opt/PyExplorer/PyExplorer"
 
         # 3. Crea il file 'control' necessario al package manager APT/dpkg
-        cat <<EOF > $DEB_DIR/DEBIAN/control
+        cat <<EOF > "$DEB_DIR/DEBIAN/control"
         Package: pyexplorer
         Version: ${VERSION}
         Section: utils
@@ -171,13 +181,13 @@ jobs:
         # 4. Gestione dinamica dell'icona per Linux
         ICON_LINE=""
         if [ -f "icon.png" ]; then
-          mkdir -p $DEB_DIR/usr/share/icons/hicolor/256x256/apps
-          convert icon.png -resize 256x256 $DEB_DIR/usr/share/icons/hicolor/256x256/apps/pyexplorer.png || true
+          mkdir -p "$DEB_DIR/usr/share/icons/hicolor/256x256/apps"
+          convert icon.png -resize 256x256 "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/pyexplorer.png" || true
           ICON_LINE="Icon=pyexplorer"
         fi
 
         # 5. Crea il file .desktop per farlo comparire nel menu delle applicazioni
-        cat <<EOF > $DEB_DIR/usr/share/applications/pyexplorer.desktop
+        cat <<EOF > "$DEB_DIR/usr/share/applications/pyexplorer.desktop"
         [Desktop Entry]
         Version=${VERSION}
         Name=PyExplorer
@@ -190,12 +200,44 @@ jobs:
         EOF
 
         # 6. Compila finalmente il pacchetto .deb
-        dpkg-deb --build $DEB_DIR
+        dpkg-deb --build --root-owner-group "$DEB_DIR"
 
-    - name: Pubblica la Release su GitHub (Linux)
-      uses: softprops/action-gh-release@v2
+    - name: Carica artifact Linux
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-linux
+        path: PyExplorer_v${{ env.VERSION }}_amd64.deb
+        if-no-files-found: error
+        compression-level: 0
+
+  # ==========================================
+  # JOB 3: PUBBLICAZIONE UNICA DELLA RELEASE
+  # ==========================================
+  release:
+    name: Pubblica Release su GitHub
+    needs: [version, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+    - name: Scarica artifact
+      uses: actions/download-artifact@v8
+      with:
+        pattern: release-*
+        path: release_assets
+        merge-multiple: true
+
+    - name: Pubblica la Release su GitHub
+      uses: softprops/action-gh-release@v3
       with:
         tag_name: v${{ env.VERSION }}
-        files: PyExplorer_v${{ env.VERSION }}_amd64.deb
+        name: PyExplorer v${{ env.VERSION }}
+        body: "Nuovo aggiornamento di PyExplorer rilasciato. Scarica l'installer per Windows o il pacchetto per Linux!"
+        fail_on_unmatched_files: true
+        files: |
+          release_assets/PyExplorer_Setup_v${{ env.VERSION }}.exe
+          release_assets/PyExplorer_v${{ env.VERSION }}_amd64.deb
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
